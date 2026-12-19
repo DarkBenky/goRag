@@ -2,6 +2,8 @@ package ragMath
 
 import "simd"
 
+// TODO: inimically use native implementation then we can optimize it
+
 func DotProductSimd(a, b []float32) float32 {
 	lanes := simd.VectorBitSize() / 32
 	acc := simd.BroadcastFloat32s(0)

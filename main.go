@@ -19,6 +19,7 @@ var groupCount = 8192
 var vecSize = 1024
 var memoryLimit = 4 * 1024 * 1024 * 1024
 var MODE = LOAD
+var r *Rag
 
 const dbPath = "rag.db"
 const dbPragmas = "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
@@ -225,8 +226,6 @@ func postEmbeddings(c *echo.Context) error {
 	return c.JSON(200, map[string]any{"status": "ok", "dbRows": dbRows})
 }
 
-var r *Rag
-
 func main() {
 	var err error
 	db, err = sql.Open("sqlite", "file:"+dbPath+dbPragmas)
@@ -266,5 +265,5 @@ func main() {
 		if err := e.Start(":8023"); err != nil {
 			slog.Error("failed to start server", "error", err)
 		}
-	}
+	} 
 }

@@ -9,7 +9,7 @@ type Embedding struct {
 type Group struct {
 	// metadata always in RAM
 	centroid []float32
-	bBoxMin  []float32
+	bBoxMin  []float32 // ideally two bBoxMin, bBoxMax of two groups should  not over lap
 	bBoxMax  []float32
 
 	fileName         [32]byte

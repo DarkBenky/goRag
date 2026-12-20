@@ -53,4 +53,6 @@ Make fast and memory efficient RAG that can be deployed on different hardware
 ## TODO
 
 - [ ] implement optimalized math
-  - [ ] Benchmark different versions 
+  - [ ] Benchmark different versions
+     
+- [ ] store to each group bbox min max

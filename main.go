@@ -128,6 +128,9 @@ func (g *GroupManger) addEmbedding(embedding []float32, text string) {
 	closestGroup.bBoxMax = ragMath.Max(closestGroup.bBoxMax, embedding)
 }
 
+// TODO: Implement findClosestMatch function
+// func (g *GroupManger) findClosestMatch(embedding []float32, topK int) []Embedding {}
+
 func main() {
 	var manager GroupManger
 	manager.LoadGroups(4) // for now use embedding size of 4 for ease of testing

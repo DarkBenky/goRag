@@ -1,6 +1,9 @@
 package ragMath
 
-import "simd"
+import (
+	"math/rand"
+	"simd"
+)
 
 // TODO: inimically use native implementation then we can optimize it
 
@@ -43,6 +46,19 @@ func DotProductNative(a, b []float32) float32 {
 	return r
 }
 
+func DotProduct(a, b []float32) float32 {
+	return DotProductNative(a, b)
+}
+
+func IsPointInBBox(point, bBoxMin, bBoxMax []float32) bool {
+	for i := 0; i < len(point); i++ {
+		if point[i] < bBoxMin[i] || point[i] > bBoxMax[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func DotProductsNative(a []float32, b [][]float32) []float32 {
 	result := make([]float32, len(b))
 	for i := range b {
@@ -62,6 +78,40 @@ func AverageNative(vectors [][]float32) []float32 {
 		sum[i] /= float32(len(vectors))
 	}
 	return sum
+}
+
+func Average(vectors [][]float32) []float32 {
+	return AverageNative(vectors)
+}
+
+func Min(a, b []float32) []float32 {
+	if len(a) != len(b) {
+		panic("vectors must be of the same length")
+	}
+	result := make([]float32, len(a))
+	for i := range a {
+		if a[i] < b[i] {
+			result[i] = a[i]
+		} else {
+			result[i] = b[i]
+		}
+	}
+	return result
+}
+
+func Max(a, b []float32) []float32 {
+	if len(a) != len(b) {
+		panic("vectors must be of the same length")
+	}
+	result := make([]float32, len(a))
+	for i := range a {
+		if a[i] > b[i] {
+			result[i] = a[i]
+		} else {
+			result[i] = b[i]
+		}
+	}
+	return result
 }
 
 func AverageSimd(vectors [][]float32) []float32 {
@@ -87,4 +137,12 @@ func AverageSimd(vectors [][]float32) []float32 {
 		out[i] = sum / float32(rows)
 	}
 	return out
+}
+
+func RandomVector(size int) []float32 {
+	vec := make([]float32, size)
+	for i := range vec {
+		vec[i] = rand.Float32()
+	}
+	return vec
 }

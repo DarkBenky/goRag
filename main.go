@@ -123,7 +123,7 @@ func (g *GroupManger) addEmbedding(embedding []float32, text string) {
 	closestGroup.embeddings = append(closestGroup.embeddings, Embedding{embedding: embedding, dbRow: idx})
 
 	// update the centroid and bounding box of the group
-	closestGroup.centroid = ragMath.Average(append([][]float32{closestGroup.centroid}, embedding))
+	closestGroup.centroid = ragMath.UpdatedAverage(closestGroup.centroid, embedding, len(closestGroup.embeddings))
 	closestGroup.bBoxMin = ragMath.Min(closestGroup.bBoxMin, embedding)
 	closestGroup.bBoxMax = ragMath.Max(closestGroup.bBoxMax, embedding)
 }

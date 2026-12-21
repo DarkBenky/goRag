@@ -84,6 +84,17 @@ func Average(vectors [][]float32) []float32 {
 	return AverageNative(vectors)
 }
 
+func UpdatedAverage(oldAverage []float32, newVector []float32, count int) []float32 {
+	if len(oldAverage) != len(newVector) {
+		panic("vectors must be of the same length")
+	}
+	newAverage := make([]float32, len(oldAverage))
+	for i := range oldAverage {
+		newAverage[i] = (oldAverage[i]*float32(count) + newVector[i]) / float32(count+1)
+	}
+	return newAverage
+}
+
 func Min(a, b []float32) []float32 {
 	if len(a) != len(b) {
 		panic("vectors must be of the same length")

@@ -55,3 +55,4 @@ Make fast and memory efficient RAG that can be deployed on different hardware
 - [ ] implement optimalized math
   - [ ] Benchmark different versions
 - [ ] store to each group bbox min max
+- [ ] add method to dedupe groups (go routine for each group can be nice)

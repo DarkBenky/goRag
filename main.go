@@ -10,14 +10,22 @@ import (
 	"math"
 	"os"
 	"slices"
+	"strings"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/labstack/echo/v5"
+	"github.com/labstack/echo/v5/middleware"
+
+	"net/http"
 )
 
 const chunkPath = "./chunks"
-const numGroups = 4
 
 var db *sql.DB
+var numGroups int
+var manager GroupManger
+var cfg Config
 
 type Embedding struct {
 	embedding []float32
@@ -40,7 +48,7 @@ type Group struct {
 }
 
 type GroupManger struct {
-	groups [numGroups]Group
+	groups []Group
 }
 
 type EmbeddingMatch struct {
@@ -51,7 +59,9 @@ type EmbeddingMatch struct {
 	metadata  string
 }
 
-func (g *GroupManger) LoadGroups(embeddingSize int) {
+func (g *GroupManger) LoadGroups(cfg Config) {
+	numGroups = cfg.GroupCount
+	g.groups = make([]Group, numGroups)
 	for i := 0; i < numGroups; i++ {
 		group := &g.groups[i]
 		path := fmt.Sprintf("%s/group_%d.bin", chunkPath, i)
@@ -59,24 +69,25 @@ func (g *GroupManger) LoadGroups(embeddingSize int) {
 			fmt.Printf("group path %q truncated to %d bytes\n", path, len(group.fileName))
 		}
 		copy(group.fileName[:], path)
-		group.embeddingSize = embeddingSize
+		group.embeddingSize = cfg.VecSize
 		group.fileSize = 0
 		group.loadedEmbeddings = false
-		vec := ragMath.RandomVector(embeddingSize)
+		vec := ragMath.RandomVector(cfg.VecSize)
 		group.centroid = vec
 		group.bBoxMin = vec
 		group.bBoxMax = vec
 	}
-	if err := os.MkdirAll(".db", 0o755); err != nil {
+	if err := os.MkdirAll(cfg.DbPath, 0o755); err != nil {
 		log.Fatalf("create db dir: %v", err)
 	}
 	var err error
-	db, err = sql.Open("sqlite", ".db/embeddings.db")
+	db, err = sql.Open("sqlite", cfg.DbPath+"/embeddings.db")
 	if err != nil {
 		log.Fatalf("open db: %v", err)
 	}
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS embeddings (
 		id INTEGER PRIMARY KEY,
+		hash TEXT NOT NULL UNIQUE,
 		text TEXT NOT NULL,
 		metadata TEXT NOT NULL DEFAULT ''
 	)`); err != nil {
@@ -84,13 +95,25 @@ func (g *GroupManger) LoadGroups(embeddingSize int) {
 	}
 }
 
-func addRecordToDB(text string, metadata string) int {
-	stmt, err := db.Prepare("INSERT INTO embeddings (text, metadata) VALUES (?, ?)")
+func hashExists(hash string) bool {
+	var id int
+	err := db.QueryRow("SELECT id FROM embeddings WHERE hash = ?", hash).Scan(&id)
+	if err == sql.ErrNoRows {
+		return false
+	}
+	if err != nil {
+		log.Fatalf("check hash: %v", err)
+	}
+	return true
+}
+
+func addRecordToDB(hash string, text string, metadata string) int {
+	stmt, err := db.Prepare("INSERT INTO embeddings (hash, text, metadata) VALUES (?, ?, ?)")
 	if err != nil {
 		log.Fatalf("prepare insert: %v", err)
 	}
 	defer stmt.Close()
-	res, err := stmt.Exec(text, metadata)
+	res, err := stmt.Exec(hash, text, metadata)
 	if err != nil {
 		log.Fatalf("insert text: %v", err)
 	}
@@ -111,7 +134,7 @@ func fetchRecordFromDB(id int) (error, string, string) {
 	return nil, text, metadata
 }
 
-func (g *GroupManger) addEmbedding(embedding []float32, text string, metadata string) {
+func (g *GroupManger) addEmbedding(hash string, embedding []float32, text string, metadata string) {
 	matchingGroups := make([]*Group, 0, numGroups/4)
 	for i := 0; i < numGroups; i++ {
 		group := &g.groups[i]
@@ -140,8 +163,8 @@ func (g *GroupManger) addEmbedding(embedding []float32, text string, metadata st
 		}
 	}
 
-	fmt.Printf("Adding embedding to group with centroid: %v\n", closestGroup.centroid)
-	idx := addRecordToDB(text, metadata)
+	fmt.Printf("Adding embedding to group with centroid: [%s]\n", formatVector(closestGroup.centroid))
+	idx := addRecordToDB(hash, text, metadata)
 	closestGroup.embeddings = append(closestGroup.embeddings, Embedding{embedding: embedding, dbRow: idx})
 
 	// update the centroid and bounding box of the group
@@ -181,10 +204,16 @@ func (g *GroupManger) findClosestMatches(embedding []float32, topK int) []Embedd
 	}
 
 	if len(closestGroup.embeddings) == 0 {
-		panic(fmt.Sprintf("group with centroid %v has no embeddings", closestGroup.centroid))
+		return nil
 	}
 	if topK < 0 {
 		panic(fmt.Sprintf("topK must be non-negative, got %d", topK))
+	}
+	if topK == 0 {
+		return nil
+	}
+	if len(closestGroup.embeddings) == 0 {
+		return nil
 	}
 
 	matches := make([]EmbeddingMatch, 0, len(closestGroup.embeddings))
@@ -247,7 +276,10 @@ func (g *GroupManger) findClosestMatch(embedding []float32, topK int) EmbeddingM
 	}
 
 	if len(closestGroup.embeddings) == 0 {
-		panic(fmt.Sprintf("group with centroid %v has no embeddings", closestGroup.centroid))
+		return EmbeddingMatch{}
+	}
+	if topK == 0 {
+		return EmbeddingMatch{}
 	}
 
 	bestScore := float32(math.Inf(-1))
@@ -272,17 +304,89 @@ func (g *GroupManger) findClosestMatch(embedding []float32, topK int) EmbeddingM
 	return bestMatch
 }
 
-func main() {
-	var manager GroupManger
-	manager.LoadGroups(4) // for now use embedding size of 4 for ease of testing
+func validateEmbeddingSize(embedding []float32) bool {
+	return len(embedding) == cfg.VecSize
+}
 
-	for i := 0; i < 32; i++ {
-		embedding := ragMath.RandomVector(4)
-		manager.addEmbedding(embedding, fmt.Sprintf("Embedding %d", i), fmt.Sprintf("metadata %d", i))
+func formatVector(v []float32) string {
+	const head, tail = 5, 2
+	if len(v) <= head+tail {
+		parts := make([]string, len(v))
+		for i, f := range v {
+			parts[i] = fmt.Sprintf("%.2f", f)
+		}
+		return strings.Join(parts, ", ")
+	}
+	parts := make([]string, 0, head+tail+1)
+	for _, f := range v[:head] {
+		parts = append(parts, fmt.Sprintf("%.2f", f))
+	}
+	parts = append(parts, "...")
+	for _, f := range v[len(v)-tail:] {
+		parts = append(parts, fmt.Sprintf("%.2f", f))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func clearDB() {
+	if _, err := db.Exec("DELETE FROM embeddings"); err != nil {
+		log.Fatalf("clear db: %v", err)
+	}
+}
+
+func main() {
+	cfg = loadConfig(".env")
+
+	manager.LoadGroups(cfg)
+
+	// for i := 0; i < 32; i++ {
+	// 	embedding := ragMath.RandomVector(cfg.VecSize)
+	// 	manager.addEmbedding(embedding, fmt.Sprintf("Embedding %d", i), fmt.Sprintf("metadata %d", i))
+	// }
+
+	// println("Finding closest match for a random embedding:")
+	// randomEmbedding := ragMath.RandomVector(cfg.VecSize)
+	// match := manager.findClosestMatch(randomEmbedding, 1)
+	// fmt.Printf("Closest match: `%v` with score %f\n", match.text, match.score)
+
+	clearDB()
+
+	e := echo.New()
+	e.Use(middleware.RequestLogger())
+	e.Use(middleware.Recover())
+
+	e.POST("/api/add", postAddEmbedding)
+
+	addr := fmt.Sprintf(":%d", cfg.Port)
+	if err := e.Start(addr); err != nil {
+		log.Fatalf("server error: %v", err)
+	}
+}
+
+func postAddEmbedding(c *echo.Context) error {
+	var req struct {
+		Hash      string    `json:"hash"`
+		Text      string    `json:"text"`
+		Metadata  string    `json:"metadata"`
+		Embedding []float32 `json:"embedding"`
 	}
 
-	println("Finding closest match for a random embedding:")
-	randomEmbedding := ragMath.RandomVector(4)
-	match := manager.findClosestMatch(randomEmbedding, 1)
-	fmt.Printf("Closest match: `%v` with score %f\n", match.text, match.score)
+	if err := c.Bind(&req); err != nil {
+		return err
+	}
+
+	if req.Hash == "" {
+		return echo.NewHTTPError(http.StatusBadRequest, "hash is required")
+	}
+
+	if !validateEmbeddingSize(req.Embedding) {
+		return echo.NewHTTPError(http.StatusBadRequest, "embedding size must match config")
+	}
+
+	if hashExists(req.Hash) {
+		return echo.NewHTTPError(http.StatusConflict, "embedding with this hash already exists")
+	}
+
+	manager.addEmbedding(req.Hash, req.Embedding, req.Text, req.Metadata)
+	return c.NoContent(200)
 }

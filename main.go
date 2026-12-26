@@ -4,11 +4,14 @@ package main
 import (
 	"cmp"
 	"database/sql"
+	"encoding/binary"
 	"fmt"
 	"gorag/ragMath"
+	"io"
 	"log"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -89,9 +92,22 @@ func (g *GroupManger) LoadGroups(cfg Config) {
 		id INTEGER PRIMARY KEY,
 		hash TEXT NOT NULL UNIQUE,
 		text TEXT NOT NULL,
-		metadata TEXT NOT NULL DEFAULT ''
+		metadata TEXT NOT NULL DEFAULT '',
+		group_id INTEGER NOT NULL,
+		file_offset INTEGER NOT NULL
 	)`); err != nil {
 		log.Fatalf("create embeddings table: %v", err)
+	}
+	for _, column := range []string{"group_id", "file_offset"} {
+		var count int
+		if err := db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('embeddings') WHERE name = ?", column).Scan(&count); err != nil {
+			log.Fatalf("check embeddings column %s: %v", column, err)
+		}
+		if count == 0 {
+			if _, err := db.Exec(fmt.Sprintf("ALTER TABLE embeddings ADD COLUMN %s INTEGER NOT NULL DEFAULT 0", column)); err != nil {
+				log.Fatalf("add embeddings column %s: %v", column, err)
+			}
+		}
 	}
 }
 
@@ -107,13 +123,13 @@ func hashExists(hash string) bool {
 	return true
 }
 
-func addRecordToDB(hash string, text string, metadata string) int {
-	stmt, err := db.Prepare("INSERT INTO embeddings (hash, text, metadata) VALUES (?, ?, ?)")
+func addRecordToDB(hash string, text string, metadata string, offset int, groupID int) int {
+	stmt, err := db.Prepare("INSERT INTO embeddings (hash, text, metadata, group_id, file_offset) VALUES (?, ?, ?, ?, ?)")
 	if err != nil {
 		log.Fatalf("prepare insert: %v", err)
 	}
 	defer stmt.Close()
-	res, err := stmt.Exec(hash, text, metadata)
+	res, err := stmt.Exec(hash, text, metadata, groupID, offset)
 	if err != nil {
 		log.Fatalf("insert text: %v", err)
 	}
@@ -132,6 +148,33 @@ func fetchRecordFromDB(id int) (error, string, string) {
 		return fmt.Errorf("fetch record from db: %v", err), "", ""
 	}
 	return nil, text, metadata
+}
+
+func addRecordToFile(embedding []float32, g *Group) int {
+	if err := os.MkdirAll(chunkPath, 0o755); err != nil {
+		log.Fatalf("create chunk dir: %v", err)
+	}
+
+	fileName := string(g.fileName[:])
+	if i := strings.IndexByte(fileName, 0); i >= 0 {
+		fileName = fileName[:i]
+	}
+	file, err := os.OpenFile(fileName, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		log.Fatalf("open group file: %v", err)
+	}
+	defer file.Close()
+
+	offset, err := file.Seek(0, io.SeekEnd)
+	if err != nil {
+		log.Fatalf("find group file end: %v", err)
+	}
+	if err := binary.Write(file, binary.LittleEndian, embedding); err != nil {
+		log.Fatalf("write embedding: %v", err)
+	}
+
+	g.fileSize += 4 * len(embedding)
+	return int(offset)
 }
 
 func (g *GroupManger) addEmbedding(hash string, embedding []float32, text string, metadata string) {
@@ -164,7 +207,15 @@ func (g *GroupManger) addEmbedding(hash string, embedding []float32, text string
 	}
 
 	fmt.Printf("Adding embedding to group with centroid: [%s]\n", formatVector(closestGroup.centroid))
-	idx := addRecordToDB(hash, text, metadata)
+	offset := addRecordToFile(embedding, closestGroup)
+	groupID := 0
+	for i := range g.groups {
+		if closestGroup == &g.groups[i] {
+			groupID = i
+			break
+		}
+	}
+	idx := addRecordToDB(hash, text, metadata, offset, groupID)
 	closestGroup.embeddings = append(closestGroup.embeddings, Embedding{embedding: embedding, dbRow: idx})
 
 	// update the centroid and bounding box of the group
@@ -329,6 +380,21 @@ func formatVector(v []float32) string {
 }
 
 func clearDB() {
+	files, err := filepath.Glob(filepath.Join(chunkPath, "group_*.bin"))
+	if err != nil {
+		log.Fatalf("find group files: %v", err)
+	}
+	for _, fileName := range files {
+		if err := os.Remove(fileName); err != nil {
+			log.Fatalf("remove group file %q: %v", fileName, err)
+		}
+	}
+
+	for i := range manager.groups {
+		manager.groups[i].fileSize = 0
+		manager.groups[i].embeddings = nil
+	}
+
 	if _, err := db.Exec("DELETE FROM embeddings"); err != nil {
 		log.Fatalf("clear db: %v", err)
 	}

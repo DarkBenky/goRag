@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"database/sql"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"gorag/ragMath"
 	"io"
@@ -14,17 +15,20 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-
-	_ "modernc.org/sqlite"
+	"sync"
+	"time"
 
 	"github.com/labstack/echo/v5"
 	"github.com/labstack/echo/v5/middleware"
+	"modernc.org/sqlite"
 
 	"net/http"
 )
 
 const chunkPath = "./chunks"
 
+var addLock sync.Mutex
+var dbLock sync.Mutex
 var db *sql.DB
 var numGroups int
 var manager GroupManger
@@ -123,21 +127,37 @@ func hashExists(hash string) bool {
 	return true
 }
 
-func addRecordToDB(hash string, text string, metadata string, offset int, groupID int) int {
-	stmt, err := db.Prepare("INSERT INTO embeddings (hash, text, metadata, group_id, file_offset) VALUES (?, ?, ?, ?, ?)")
-	if err != nil {
-		log.Fatalf("prepare insert: %v", err)
+func addRecordToDB(hash string, text string, metadata string, offset int, groupID int) (int, error) {
+	dbLock.Lock()
+	defer dbLock.Unlock()
+
+	for attempt := 0; attempt < 5; attempt++ {
+		stmt, err := db.Prepare("INSERT INTO embeddings (hash, text, metadata, group_id, file_offset) VALUES (?, ?, ?, ?, ?)")
+		if err != nil {
+			return 0, fmt.Errorf("prepare insert: %w", err)
+		}
+
+		res, execErr := stmt.Exec(hash, text, metadata, groupID, offset)
+		closeErr := stmt.Close()
+		if execErr != nil {
+			err = execErr
+		} else if closeErr != nil {
+			return 0, fmt.Errorf("close insert statement: %w", closeErr)
+		} else {
+			id, err := res.LastInsertId()
+			if err != nil {
+				return 0, fmt.Errorf("last insert id: %w", err)
+			}
+			return int(id), nil
+		}
+
+		var sqliteErr *sqlite.Error
+		if !errors.As(err, &sqliteErr) || (sqliteErr.Code() != 5 && sqliteErr.Code() != 6) || attempt == 4 {
+			return 0, fmt.Errorf("insert text: %w", err)
+		}
+		time.Sleep(time.Duration(1<<attempt) * 50 * time.Millisecond)
 	}
-	defer stmt.Close()
-	res, err := stmt.Exec(hash, text, metadata, groupID, offset)
-	if err != nil {
-		log.Fatalf("insert text: %v", err)
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		log.Fatalf("last insert id: %v", err)
-	}
-	return int(id)
+	return 0, errors.New("insert text: retry limit reached")
 }
 
 func fetchRecordFromDB(id int) (error, string, string) {
@@ -177,7 +197,27 @@ func addRecordToFile(embedding []float32, g *Group) int {
 	return int(offset)
 }
 
-func (g *GroupManger) addEmbedding(hash string, embedding []float32, text string, metadata string) {
+func removeLastRecordFromFile(g *Group, offset int) error {
+	fileName := string(g.fileName[:])
+	if i := strings.IndexByte(fileName, 0); i >= 0 {
+		fileName = fileName[:i]
+	}
+	file, err := os.OpenFile(fileName, os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("open group file for rollback: %w", err)
+	}
+	defer file.Close()
+
+	if err := file.Truncate(int64(offset)); err != nil {
+		return fmt.Errorf("truncate group file: %w", err)
+	}
+	g.fileSize = offset
+	return nil
+}
+
+func (g *GroupManger) addEmbedding(hash string, embedding []float32, text string, metadata string) error {
+	addLock.Lock()
+	defer addLock.Unlock()
 	matchingGroups := make([]*Group, 0, numGroups/4)
 	for i := 0; i < numGroups; i++ {
 		group := &g.groups[i]
@@ -215,13 +255,21 @@ func (g *GroupManger) addEmbedding(hash string, embedding []float32, text string
 			break
 		}
 	}
-	idx := addRecordToDB(hash, text, metadata, offset, groupID)
+	idx, err := addRecordToDB(hash, text, metadata, offset, groupID)
+	if err != nil {
+		if rollbackErr := removeLastRecordFromFile(closestGroup, offset); rollbackErr != nil {
+			return fmt.Errorf("add database record: %v; rollback file: %w", err, rollbackErr)
+		}
+		return fmt.Errorf("add database record: %w", err)
+	}
+
 	closestGroup.embeddings = append(closestGroup.embeddings, Embedding{embedding: embedding, dbRow: idx})
 
 	// update the centroid and bounding box of the group
 	closestGroup.centroid = ragMath.UpdatedAverage(closestGroup.centroid, embedding, len(closestGroup.embeddings)-1)
 	closestGroup.bBoxMin = ragMath.Min(closestGroup.bBoxMin, embedding)
 	closestGroup.bBoxMax = ragMath.Max(closestGroup.bBoxMax, embedding)
+	return nil
 }
 
 func (g *GroupManger) findClosestMatches(embedding []float32, topK int) []EmbeddingMatch {
@@ -417,6 +465,8 @@ func main() {
 
 	clearDB()
 
+	db.SetMaxOpenConns(1)
+
 	e := echo.New()
 	e.Use(middleware.RequestLogger())
 	e.Use(middleware.Recover())
@@ -453,6 +503,8 @@ func postAddEmbedding(c *echo.Context) error {
 		return echo.NewHTTPError(http.StatusConflict, "embedding with this hash already exists")
 	}
 
-	manager.addEmbedding(req.Hash, req.Embedding, req.Text, req.Metadata)
-	return c.NoContent(200)
+	if err := manager.addEmbedding(req.Hash, req.Embedding, req.Text, req.Metadata); err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error())
+	}
+	return c.NoContent(http.StatusOK)
 }

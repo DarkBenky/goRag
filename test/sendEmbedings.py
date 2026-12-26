@@ -51,10 +51,15 @@ def postEmbedding(code: str, lang: str, hash_val: str, embedding, serverUrl: str
 
 
 if __name__ == "__main__":
+    maxFailCount = 5
     for code, lang, hash_val, embedding in iterEmbeddings():
         try:
             status = postEmbedding(code, lang, hash_val, embedding)
             print(f"Posted {hash_val} ({lang}) -> HTTP {status}")
+            maxFailCount = 5
         except Exception as e:
             print(f"Failed to post {hash_val} ({lang}): {e}")
+            maxFailCount =- 1
+            if maxFailCount <= 0:
+                break
     

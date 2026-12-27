@@ -10,6 +10,7 @@ type Config struct {
 	GroupCount int
 	VecSize    int
 	DbPath     string
+	ChunkPath  string
 	Port       int
 }
 
@@ -20,6 +21,7 @@ func loadConfig(path string) Config {
 		GroupCount: envInt(values, "groupCount", 8192),
 		VecSize:    envInt(values, "vecSize", 1024),
 		DbPath:     envValueOr(values, "dbPath", "./.db"),
+		ChunkPath:  envValueOr(values, "chunkPath", "./chunks"),
 		Port:       envInt(values, "port", 8080),
 	}
 }

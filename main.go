@@ -25,8 +25,6 @@ import (
 	"net/http"
 )
 
-const chunkPath = "./chunks"
-
 var addLock sync.Mutex
 var dbLock sync.Mutex
 var db *sql.DB
@@ -71,7 +69,7 @@ func (g *GroupManger) LoadGroups(cfg Config) {
 	g.groups = make([]Group, numGroups)
 	for i := 0; i < numGroups; i++ {
 		group := &g.groups[i]
-		path := fmt.Sprintf("%s/group_%d.bin", chunkPath, i)
+		path := fmt.Sprintf("%s/group_%d.bin", cfg.ChunkPath, i)
 		if len(path) > len(group.fileName) {
 			fmt.Printf("group path %q truncated to %d bytes\n", path, len(group.fileName))
 		}
@@ -171,7 +169,7 @@ func fetchRecordFromDB(id int) (error, string, string) {
 }
 
 func addRecordToFile(embedding []float32, g *Group) int {
-	if err := os.MkdirAll(chunkPath, 0o755); err != nil {
+	if err := os.MkdirAll(cfg.ChunkPath, 0o755); err != nil {
 		log.Fatalf("create chunk dir: %v", err)
 	}
 
@@ -428,7 +426,7 @@ func formatVector(v []float32) string {
 }
 
 func clearDB() {
-	files, err := filepath.Glob(filepath.Join(chunkPath, "group_*.bin"))
+	files, err := filepath.Glob(filepath.Join(cfg.ChunkPath, "group_*.bin"))
 	if err != nil {
 		log.Fatalf("find group files: %v", err)
 	}

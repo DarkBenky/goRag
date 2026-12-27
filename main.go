@@ -64,7 +64,12 @@ type EmbeddingMatch struct {
 	metadata  string
 }
 
+func (g *GroupManger) SaveGroups(cfg Config) {
+	// TODO: Implement saving groups to disk
+}
+
 func (g *GroupManger) LoadGroups(cfg Config) {
+	// TODO: Update based on the new SaveGroups function
 	numGroups = cfg.GroupCount
 	g.groups = make([]Group, numGroups)
 	for i := 0; i < numGroups; i++ {

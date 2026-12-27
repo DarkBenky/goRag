@@ -2,6 +2,7 @@ import json
 import sqlite3
 import struct
 import urllib.request
+import time
 
 import sqlite_vec
 
@@ -51,15 +52,34 @@ def postEmbedding(code: str, lang: str, hash_val: str, embedding, serverUrl: str
 
 
 if __name__ == "__main__":
+    added = 0
     maxFailCount = 5
+    failedCount = 0
+    start = time.time()
     for code, lang, hash_val, embedding in iterEmbeddings():
+        failed = False
         try:
             status = postEmbedding(code, lang, hash_val, embedding)
             print(f"Posted {hash_val} ({lang}) -> HTTP {status}")
-            maxFailCount = 5
+            if status != 200:
+                print(f"Fail: {status}")
+                failed = True
+            else:
+                maxFailCount = 5
+                added += 1
+                if added % 128 == 0:
+                    print("\nRate:", added / (time.time() - start), " tps\n")
         except Exception as e:
             print(f"Failed to post {hash_val} ({lang}): {e}")
-            maxFailCount =- 1
+            failed = True
+
+        if failed:
+            failedCount += 1
+            maxFailCount -= 1
             if maxFailCount <= 0:
+                print("Too many failures, aborting")
+                print("="*24)
+                print(f"Added {added} embeddings")
+                print(f"Failed to add {failedCount} embeddings")
                 break
     

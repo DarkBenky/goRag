@@ -150,10 +150,10 @@ func AverageSimd(vectors [][]float32) []float32 {
 	return out
 }
 
-func RandomVector(size int) []float32 {
+func RandomVector(size int, rangeMin float32, rangeMax float32) []float32 {
 	vec := make([]float32, size)
 	for i := range vec {
-		vec[i] = rand.Float32()
+		vec[i] = rangeMin + rand.Float32()*(rangeMax-rangeMin)
 	}
 	return vec
 }

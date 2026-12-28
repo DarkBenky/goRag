@@ -1,3 +1,6 @@
 chunks
 .db
 test/__pycache__
+gorag
+.db/embeddings.db
+groups/groups.json

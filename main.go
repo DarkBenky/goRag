@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"database/sql"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"gorag/ragMath"
@@ -39,21 +40,22 @@ type Embedding struct {
 
 type Group struct {
 	// metadata always in RAM
-	centroid []float32
-	bBoxMin  []float32 // ideally two bBoxMin, bBoxMax of two groups should  not over lap
-	bBoxMax  []float32
+	Centroid []float32 `json:"centroid"`
+	BBoxMin  []float32 `json:"bBoxMin"` // ideally two bBoxMin, bBoxMax of two groups should  not over lap
+	BBoxMax  []float32 `json:"bBoxMax"`
 
-	fileName         [32]byte
-	embeddingSize    int
-	fileSize         int
-	loadedEmbeddings bool
+	FileName         [32]byte `json:"fileName"`
+	EmbeddingSize    int      `json:"embeddingSize"`
+	FileSize         int      `json:"fileSize"`
+	Count            int      `json:"count"`
+	LoadedEmbeddings bool     `json:"loadedEmbeddings"`
 
 	// embeddings only loaded when needed
-	embeddings []Embedding
+	embeddings []Embedding `json:"-"`
 }
 
 type GroupManger struct {
-	groups []Group
+	Groups []Group `json:"groups"`
 }
 
 type EmbeddingMatch struct {
@@ -65,32 +67,56 @@ type EmbeddingMatch struct {
 }
 
 func (g *GroupManger) SaveGroups(cfg Config) {
-	// TODO: Implement saving groups to disk
+	if err := os.MkdirAll(cfg.GroupPath, 0o755); err != nil {
+		log.Fatalf("create group dir: %v", err)
+	}
+	data, err := json.MarshalIndent(g, "", "  ")
+	if err != nil {
+		log.Fatalf("marshal groups: %v", err)
+	}
+	path := filepath.Join(cfg.GroupPath, "groups.json")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		log.Fatalf("write groups: %v", err)
+	}
 }
 
 func (g *GroupManger) LoadGroups(cfg Config) {
-	// TODO: Update based on the new SaveGroups function
 	numGroups = cfg.GroupCount
-	g.groups = make([]Group, numGroups)
-	for i := 0; i < numGroups; i++ {
-		group := &g.groups[i]
-		path := fmt.Sprintf("%s/group_%d.bin", cfg.ChunkPath, i)
-		if len(path) > len(group.fileName) {
-			fmt.Printf("group path %q truncated to %d bytes\n", path, len(group.fileName))
+
+	// Try to load groups from file
+	path := filepath.Join(cfg.GroupPath, "groups.json")
+	data, err := os.ReadFile(path)
+	if err == nil {
+		if err := json.Unmarshal(data, g); err != nil {
+			log.Fatalf("unmarshal groups: %v", err)
 		}
-		copy(group.fileName[:], path)
-		group.embeddingSize = cfg.VecSize
-		group.fileSize = 0
-		group.loadedEmbeddings = false
-		vec := ragMath.RandomVector(cfg.VecSize)
-		group.centroid = vec
-		group.bBoxMin = vec
-		group.bBoxMax = vec
+		numGroups = len(g.Groups)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		log.Fatalf("read %s: %v", path, err)
+	} else {
+		fmt.Printf("Groups file %s does not exist, initializing new groups\n", path)
+		g.Groups = make([]Group, numGroups)
+		for i := 0; i < numGroups; i++ {
+			group := &g.Groups[i]
+			path := fmt.Sprintf("%s/group_%d.bin", cfg.ChunkPath, i)
+			if len(path) > len(group.FileName) {
+				fmt.Printf("group path %q truncated to %d bytes\n", path, len(group.FileName))
+			}
+			copy(group.FileName[:], path)
+			group.EmbeddingSize = cfg.VecSize
+			group.FileSize = 0
+			group.Count = 0
+			group.LoadedEmbeddings = false
+			vec := ragMath.RandomVector(cfg.VecSize, 0.0, 0.6) // Most of embedding are in range of 0.0 to 0.6
+			group.Centroid = vec
+			group.BBoxMin = vec
+			group.BBoxMax = vec
+		}
+		g.SaveGroups(cfg)
 	}
 	if err := os.MkdirAll(cfg.DbPath, 0o755); err != nil {
 		log.Fatalf("create db dir: %v", err)
 	}
-	var err error
 	db, err = sql.Open("sqlite", cfg.DbPath+"/embeddings.db")
 	if err != nil {
 		log.Fatalf("open db: %v", err)
@@ -178,7 +204,7 @@ func addRecordToFile(embedding []float32, g *Group) int {
 		log.Fatalf("create chunk dir: %v", err)
 	}
 
-	fileName := string(g.fileName[:])
+	fileName := string(g.FileName[:])
 	if i := strings.IndexByte(fileName, 0); i >= 0 {
 		fileName = fileName[:i]
 	}
@@ -196,12 +222,13 @@ func addRecordToFile(embedding []float32, g *Group) int {
 		log.Fatalf("write embedding: %v", err)
 	}
 
-	g.fileSize += 4 * len(embedding)
+	g.FileSize += 4 * len(embedding)
+	g.Count++
 	return int(offset)
 }
 
 func removeLastRecordFromFile(g *Group, offset int) error {
-	fileName := string(g.fileName[:])
+	fileName := string(g.FileName[:])
 	if i := strings.IndexByte(fileName, 0); i >= 0 {
 		fileName = fileName[:i]
 	}
@@ -214,7 +241,8 @@ func removeLastRecordFromFile(g *Group, offset int) error {
 	if err := file.Truncate(int64(offset)); err != nil {
 		return fmt.Errorf("truncate group file: %w", err)
 	}
-	g.fileSize = offset
+	g.FileSize = offset
+	g.Count--
 	return nil
 }
 
@@ -223,8 +251,8 @@ func (g *GroupManger) addEmbedding(hash string, embedding []float32, text string
 	defer addLock.Unlock()
 	matchingGroups := make([]*Group, 0, numGroups/4)
 	for i := 0; i < numGroups; i++ {
-		group := &g.groups[i]
-		if ragMath.IsPointInBBox(embedding, group.bBoxMin, group.bBoxMax) {
+		group := &g.Groups[i]
+		if ragMath.IsPointInBBox(embedding, group.BBoxMin, group.BBoxMax) {
 			matchingGroups = append(matchingGroups, group)
 		}
 	}
@@ -232,10 +260,10 @@ func (g *GroupManger) addEmbedding(hash string, embedding []float32, text string
 	var closestGroup *Group
 	if len(matchingGroups) == 0 {
 		fmt.Println("No matching groups found for embedding, we need to find closest group")
-		closestGroup = &g.groups[0]
+		closestGroup = &g.Groups[0]
 		for i := 0; i < numGroups; i++ {
-			group := &g.groups[i]
-			if ragMath.DotProductNative(embedding, group.centroid) > ragMath.DotProductNative(embedding, closestGroup.centroid) {
+			group := &g.Groups[i]
+			if ragMath.DotProductNative(embedding, group.Centroid) > ragMath.DotProductNative(embedding, closestGroup.Centroid) {
 				closestGroup = group
 			}
 		}
@@ -243,17 +271,17 @@ func (g *GroupManger) addEmbedding(hash string, embedding []float32, text string
 		fmt.Printf("Found %d matching groups for embedding\n", len(matchingGroups))
 		closestGroup = matchingGroups[0]
 		for _, group := range matchingGroups {
-			if ragMath.DotProductNative(embedding, group.centroid) > ragMath.DotProductNative(embedding, closestGroup.centroid) {
+			if ragMath.DotProductNative(embedding, group.Centroid) > ragMath.DotProductNative(embedding, closestGroup.Centroid) {
 				closestGroup = group
 			}
 		}
 	}
 
-	fmt.Printf("Adding embedding to group with centroid: [%s]\n", formatVector(closestGroup.centroid))
+	fmt.Printf("Adding embedding to group with centroid: [%s]\n", formatVector(closestGroup.Centroid))
 	offset := addRecordToFile(embedding, closestGroup)
 	groupID := 0
-	for i := range g.groups {
-		if closestGroup == &g.groups[i] {
+	for i := range g.Groups {
+		if closestGroup == &g.Groups[i] {
 			groupID = i
 			break
 		}
@@ -269,9 +297,15 @@ func (g *GroupManger) addEmbedding(hash string, embedding []float32, text string
 	closestGroup.embeddings = append(closestGroup.embeddings, Embedding{embedding: embedding, dbRow: idx})
 
 	// update the centroid and bounding box of the group
-	closestGroup.centroid = ragMath.UpdatedAverage(closestGroup.centroid, embedding, len(closestGroup.embeddings)-1)
-	closestGroup.bBoxMin = ragMath.Min(closestGroup.bBoxMin, embedding)
-	closestGroup.bBoxMax = ragMath.Max(closestGroup.bBoxMax, embedding)
+	if closestGroup.Count == 1 {
+		closestGroup.Centroid = embedding
+		closestGroup.BBoxMin = embedding
+		closestGroup.BBoxMax = embedding
+	} else {
+		closestGroup.Centroid = ragMath.UpdatedAverage(closestGroup.Centroid, embedding, len(closestGroup.embeddings)-1)
+		closestGroup.BBoxMin = ragMath.Min(closestGroup.BBoxMin, embedding)
+		closestGroup.BBoxMax = ragMath.Max(closestGroup.BBoxMax, embedding)
+	}
 	return nil
 }
 
@@ -279,8 +313,8 @@ func (g *GroupManger) findClosestMatches(embedding []float32, topK int) []Embedd
 	matchingGroups := make([]*Group, 0, numGroups/4)
 
 	for i := 0; i < numGroups; i++ {
-		group := &g.groups[i]
-		if ragMath.IsPointInBBox(embedding, group.bBoxMin, group.bBoxMax) {
+		group := &g.Groups[i]
+		if ragMath.IsPointInBBox(embedding, group.BBoxMin, group.BBoxMax) {
 			matchingGroups = append(matchingGroups, group)
 		}
 	}
@@ -288,10 +322,10 @@ func (g *GroupManger) findClosestMatches(embedding []float32, topK int) []Embedd
 	var closestGroup *Group
 	if len(matchingGroups) == 0 {
 		fmt.Println("No matching groups found for embedding, we need to find closest group")
-		closestGroup = &g.groups[0]
+		closestGroup = &g.Groups[0]
 		for i := 0; i < numGroups; i++ {
-			group := &g.groups[i]
-			if ragMath.DotProductNative(embedding, group.centroid) > ragMath.DotProductNative(embedding, closestGroup.centroid) {
+			group := &g.Groups[i]
+			if ragMath.DotProductNative(embedding, group.Centroid) > ragMath.DotProductNative(embedding, closestGroup.Centroid) {
 				closestGroup = group
 			}
 		}
@@ -299,7 +333,7 @@ func (g *GroupManger) findClosestMatches(embedding []float32, topK int) []Embedd
 		fmt.Printf("Found %d matching groups for embedding\n", len(matchingGroups))
 		closestGroup = matchingGroups[0]
 		for _, group := range matchingGroups {
-			if ragMath.DotProductNative(embedding, group.centroid) > ragMath.DotProductNative(embedding, closestGroup.centroid) {
+			if ragMath.DotProductNative(embedding, group.Centroid) > ragMath.DotProductNative(embedding, closestGroup.Centroid) {
 				closestGroup = group
 			}
 		}
@@ -351,8 +385,8 @@ func (g *GroupManger) findClosestMatch(embedding []float32, topK int) EmbeddingM
 	matchingGroups := make([]*Group, 0, numGroups/4)
 
 	for i := 0; i < numGroups; i++ {
-		group := &g.groups[i]
-		if ragMath.IsPointInBBox(embedding, group.bBoxMin, group.bBoxMax) {
+		group := &g.Groups[i]
+		if ragMath.IsPointInBBox(embedding, group.BBoxMin, group.BBoxMax) {
 			matchingGroups = append(matchingGroups, group)
 		}
 	}
@@ -360,10 +394,10 @@ func (g *GroupManger) findClosestMatch(embedding []float32, topK int) EmbeddingM
 	var closestGroup *Group
 	if len(matchingGroups) == 0 {
 		fmt.Println("No matching groups found for embedding, we need to find closest group")
-		closestGroup = &g.groups[0]
+		closestGroup = &g.Groups[0]
 		for i := 0; i < numGroups; i++ {
-			group := &g.groups[i]
-			if ragMath.DotProductNative(embedding, group.centroid) > ragMath.DotProductNative(embedding, closestGroup.centroid) {
+			group := &g.Groups[i]
+			if ragMath.DotProductNative(embedding, group.Centroid) > ragMath.DotProductNative(embedding, closestGroup.Centroid) {
 				closestGroup = group
 			}
 		}
@@ -371,7 +405,7 @@ func (g *GroupManger) findClosestMatch(embedding []float32, topK int) EmbeddingM
 		fmt.Printf("Found %d matching groups for embedding\n", len(matchingGroups))
 		closestGroup = matchingGroups[0]
 		for _, group := range matchingGroups {
-			if ragMath.DotProductNative(embedding, group.centroid) > ragMath.DotProductNative(embedding, closestGroup.centroid) {
+			if ragMath.DotProductNative(embedding, group.Centroid) > ragMath.DotProductNative(embedding, closestGroup.Centroid) {
 				closestGroup = group
 			}
 		}
@@ -431,6 +465,7 @@ func formatVector(v []float32) string {
 }
 
 func clearDB() {
+	fmt.Println("Clearing database and group files...")
 	files, err := filepath.Glob(filepath.Join(cfg.ChunkPath, "group_*.bin"))
 	if err != nil {
 		log.Fatalf("find group files: %v", err)
@@ -441,14 +476,26 @@ func clearDB() {
 		}
 	}
 
-	for i := range manager.groups {
-		manager.groups[i].fileSize = 0
-		manager.groups[i].embeddings = nil
+	for i := range manager.Groups {
+		manager.Groups[i].FileSize = 0
+		manager.Groups[i].Count = 0
+		manager.Groups[i].embeddings = nil
 	}
 
 	if _, err := db.Exec("DELETE FROM embeddings"); err != nil {
 		log.Fatalf("clear db: %v", err)
 	}
+
+	files, err = filepath.Glob(filepath.Join(cfg.GroupPath, "groups.json"))
+	if err != nil {
+		log.Fatalf("find groups.json: %v", err)
+	}
+	for _, fileName := range files {
+		if err := os.Remove(fileName); err != nil {
+			log.Fatalf("remove groups.json %q: %v", fileName, err)
+		}
+	}
+	manager.SaveGroups(cfg)
 }
 
 func main() {
@@ -475,6 +522,7 @@ func main() {
 	e.Use(middleware.Recover())
 
 	e.POST("/api/add", postAddEmbedding)
+	e.GET("/api/vectors", getVectors)
 
 	addr := fmt.Sprintf(":%d", cfg.Port)
 	if err := e.Start(addr); err != nil {
@@ -510,4 +558,34 @@ func postAddEmbedding(c *echo.Context) error {
 		return echo.NewHTTPError(http.StatusInternalServerError, err.Error())
 	}
 	return c.NoContent(http.StatusOK)
+}
+
+func appendVector(dst []byte, v []float32) []byte {
+	for _, f := range v {
+		dst = binary.LittleEndian.AppendUint32(dst, math.Float32bits(f))
+	}
+	return dst
+}
+
+// Binary layout: uint32 n, uint32 dim, uint32 counts[n],
+// float32 centroids[n][dim], float32 bBoxMin[n][dim], float32 bBoxMax[n][dim].
+func getVectors(c *echo.Context) error {
+	n := len(manager.Groups)
+	dim := cfg.VecSize
+	buf := make([]byte, 0, 8+4*n+3*4*n*dim)
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(n))
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(dim))
+	for i := range manager.Groups {
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(manager.Groups[i].Count))
+	}
+	for i := range manager.Groups {
+		buf = appendVector(buf, manager.Groups[i].Centroid)
+	}
+	for i := range manager.Groups {
+		buf = appendVector(buf, manager.Groups[i].BBoxMin)
+	}
+	for i := range manager.Groups {
+		buf = appendVector(buf, manager.Groups[i].BBoxMax)
+	}
+	return c.Blob(http.StatusOK, "application/octet-stream", buf)
 }

@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import struct
+import sys
 import urllib.request
 import time
 
@@ -52,6 +53,11 @@ def postEmbedding(code: str, lang: str, hash_val: str, embedding, serverUrl: str
 
 
 if __name__ == "__main__":
+    if "--stats" in sys.argv:
+        from viewStats import serve
+        serve()
+        raise SystemExit
+
     added = 0
     maxFailCount = 5
     failedCount = 0

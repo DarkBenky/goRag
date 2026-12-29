@@ -309,6 +309,7 @@ func (g *GroupManger) addEmbedding(hash string, embedding []float32, text string
 	return nil
 }
 
+// TODO: Update this function so it is no dependant on the in memory embeddings
 func (g *GroupManger) findClosestMatches(embedding []float32, topK int) []EmbeddingMatch {
 	matchingGroups := make([]*Group, 0, numGroups/4)
 
